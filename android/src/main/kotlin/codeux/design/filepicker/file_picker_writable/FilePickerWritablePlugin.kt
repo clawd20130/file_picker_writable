@@ -92,6 +92,9 @@ class FilePickerWritablePlugin :
           "openDirectoryPicker" -> {
             impl.openDirectoryPicker(result)
           }
+          "openFileOrDirectoryPicker" -> {
+            result.notImplemented()
+          }
           "readFileWithIdentifier" -> {
             val identifier =
                     call.argument<String>("identifier")

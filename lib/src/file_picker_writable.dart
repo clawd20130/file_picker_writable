@@ -130,6 +130,65 @@ class DirectoryInfo {
   String toJsonString() => json.encode(toJson());
 }
 
+/// Contains either a user selected [FileInfo] or a user selected
+/// [DirectoryInfo] returned from [FilePickerWritable.openFileOrDirectory].
+class PickedFileOrDirectory {
+  const PickedFileOrDirectory.file(FileInfo this.file) : directory = null;
+
+  const PickedFileOrDirectory.directory(DirectoryInfo this.directory)
+      : file = null;
+
+  final FileInfo? file;
+  final DirectoryInfo? directory;
+
+  bool get isDirectory => directory != null;
+  bool get isFile => file != null;
+
+  static PickedFileOrDirectory fromJson(Map<String, dynamic> json) {
+    final type = json['type'];
+    if (type == 'file') {
+      final rawFile = json['file'];
+      if (rawFile is! Map<dynamic, dynamic>) {
+        throw const FormatException(
+          'Expected a map in "file" for PickedFileOrDirectory of type "file".',
+        );
+      }
+      return PickedFileOrDirectory.file(
+        FileInfo.fromJson(Map<String, dynamic>.from(rawFile)),
+      );
+    }
+    if (type == 'directory') {
+      final rawDirectory = json['directory'];
+      if (rawDirectory is! Map<dynamic, dynamic>) {
+        throw const FormatException(
+          'Expected a map in "directory" for PickedFileOrDirectory of type "directory".',
+        );
+      }
+      return PickedFileOrDirectory.directory(
+        DirectoryInfo.fromJson(Map<String, dynamic>.from(rawDirectory)),
+      );
+    }
+    throw FormatException('Unknown PickedFileOrDirectory type: $type');
+  }
+
+  Map<String, dynamic> toJson() {
+    final dir = directory;
+    if (dir != null) {
+      return <String, dynamic>{
+        'type': 'directory',
+        'directory': dir.toJson(),
+      };
+    }
+    return <String, dynamic>{
+      'type': 'file',
+      'file': file!.toJson(),
+    };
+  }
+
+  @override
+  String toString() => 'PickedFileOrDirectory{${toJson()}}';
+}
+
 typedef FileReader<T> = Future<T> Function(FileInfo fileInfo, File file);
 
 /// Singleton to accessing services of the FilePickerWritable plugin.
@@ -270,6 +329,19 @@ class FilePickerWritable {
       return null;
     }
     return DirectoryInfo.fromJson(Map<String, dynamic>.from(result));
+  }
+
+  /// Shows a unified picker so the user can select either a file or a folder,
+  /// returning a [PickedFileOrDirectory], or `null` if the user cancelled.
+  Future<PickedFileOrDirectory?> openFileOrDirectory() async {
+    _logger.finest('openFileOrDirectory()');
+    final result = await _channel
+        .invokeMethod<Map<Object?, Object?>>('openFileOrDirectoryPicker');
+    if (result == null) {
+      _logger.finer('User cancelled unified picker.');
+      return null;
+    }
+    return PickedFileOrDirectory.fromJson(Map<String, dynamic>.from(result));
   }
 
   /// Opens a file picker for the user to create a file.

@@ -24,11 +24,17 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         case file
         case create
         case directory
+        case fileOrDirectory
+    }
+
+    private struct DirectoryChildPayload: Codable {
+        let dirBookmark: Data
+        let relPath: String
     }
 
     private enum FileIdentifier {
         case fileBookmark(Data)
-        case directoryChild(dirBookmark: Data, dirBookmarkBase64: String, relPath: String)
+        case directoryChild(dirBookmark: Data, relPath: String)
     }
 
     private static let directoryChildIdentifierPrefix = "fpw_dir_child_v1:"
@@ -101,6 +107,8 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
                 openFilePickerForCreate(path: path, result: result)
             case "openDirectoryPicker":
                 openDirectoryPicker(result: result)
+            case "openFileOrDirectoryPicker":
+                openFileOrDirectoryPicker(result: result)
             case "readFileWithIdentifier":
                 guard
                     let args = call.arguments as? Dictionary<String, Any>,
@@ -164,27 +172,47 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         if relPath.isEmpty || relPath == "." || relPath == ".." {
             return false
         }
-        if relPath.contains("/") || relPath.contains("\\") || relPath.contains("..") || relPath.utf8.contains(0) {
+        if relPath.contains("/") || relPath.contains("\\") || relPath.utf8.contains(0) {
             return false
         }
         return true
+    }
+
+    private static func _icloudPlaceholderRealName(for fileName: String) -> String? {
+        let suffix = ".icloud"
+        guard fileName.hasPrefix("."),
+              fileName.hasSuffix(suffix),
+              fileName.count > 1 + suffix.count else {
+            return nil
+        }
+        let realName = String(fileName.dropFirst().dropLast(suffix.count))
+        guard !realName.hasPrefix("."), _isValidRelativePath(realName) else {
+            return nil
+        }
+        return realName
     }
 
     private static func _isDirectChild(_ childUrl: URL, of folderUrl: URL) -> Bool {
         return childUrl.standardizedFileURL.deletingLastPathComponent().path == folderUrl.standardizedFileURL.path
     }
 
-    private static func _encodeDirectoryChildIdentifier(dirBookmarkBase64: String, relPath: String) throws -> String {
-        guard !dirBookmarkBase64.isEmpty,
-              Data(base64Encoded: dirBookmarkBase64) != nil,
-              _isValidRelativePath(relPath) else {
+    private static func _isDirectory(url: URL) -> Bool {
+        let startedAccessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if startedAccessing {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        return (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+    }
+
+    private static func _encodeDirectoryChildIdentifier(dirBookmark: Data, relPath: String) throws -> String {
+        guard !dirBookmark.isEmpty, _isValidRelativePath(relPath) else {
             throw FilePickerError.invalidArguments(message: "Invalid directory child identifier components.")
         }
-        let payload: [String: String] = [
-            "dirBookmark": dirBookmarkBase64,
-            "relPath": relPath,
-        ]
-        let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let jsonData = try encoder.encode(DirectoryChildPayload(dirBookmark: dirBookmark, relPath: relPath))
         return directoryChildIdentifierPrefix + _base64UrlEncode(jsonData)
     }
 
@@ -192,19 +220,14 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         if identifier.hasPrefix(directoryChildIdentifierPrefix) {
             let encodedPayload = String(identifier.dropFirst(directoryChildIdentifierPrefix.count))
             guard let jsonData = _base64UrlDecode(encodedPayload),
-                  let jsonObject = try? JSONSerialization.jsonObject(with: jsonData, options: []),
-                  let dict = jsonObject as? [String: Any],
-                  let dirBookmarkBase64 = dict["dirBookmark"] as? String,
-                  !dirBookmarkBase64.isEmpty,
-                  let dirBookmark = Data(base64Encoded: dirBookmarkBase64),
-                  !dirBookmark.isEmpty,
-                  let relPath = dict["relPath"] as? String,
-                  _isValidRelativePath(relPath) else {
+                  let payload = try? JSONDecoder().decode(DirectoryChildPayload.self, from: jsonData),
+                  !payload.dirBookmark.isEmpty,
+                  _isValidRelativePath(payload.relPath) else {
                 return nil
             }
-            return .directoryChild(dirBookmark: dirBookmark, dirBookmarkBase64: dirBookmarkBase64, relPath: relPath)
+            return .directoryChild(dirBookmark: payload.dirBookmark, relPath: payload.relPath)
         }
-        guard let bookmark = Data(base64Encoded: identifier) else {
+        guard !identifier.isEmpty, let bookmark = Data(base64Encoded: identifier), !bookmark.isEmpty else {
             return nil
         }
         return .fileBookmark(bookmark)
@@ -260,7 +283,7 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
                 result(FlutterError(code: readError.code, message: readError.message, details: readError.details))
             }
 
-        case .directoryChild(let dirBookmark, _, let relPath):
+        case .directoryChild(let dirBookmark, let relPath):
             var isStale: Bool = false
             let folderUrl: URL
             do {
@@ -291,7 +314,7 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
                     logDebug("readFile: directory bookmark is stale for \(childUrl.lastPathComponent); returning a refreshed identifier")
                     let refreshedDirBookmark = try folderUrl.bookmarkData()
                     returnedIdentifier = try SwiftFilePickerWritablePlugin._encodeDirectoryChildIdentifier(
-                        dirBookmarkBase64: refreshedDirBookmark.base64EncodedString(),
+                        dirBookmark: refreshedDirBookmark,
                         relPath: relPath
                     )
                 } else {
@@ -423,7 +446,7 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
             url.stopAccessingSecurityScopedResource()
             result(_fileInfoResult(tempFile: url, originalURL: url, identifier: identifier))
 
-        case .directoryChild(let dirBookmark, _, let relPath):
+        case .directoryChild(let dirBookmark, let relPath):
             if let activeFolderUrl = _releaseSecurityScope(identifier: identifier) {
                 let childUrl = activeFolderUrl.appendingPathComponent(relPath, isDirectory: false)
                 result(_fileInfoResult(tempFile: childUrl, originalURL: childUrl, identifier: identifier))
@@ -454,7 +477,7 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
             let sourceFile = URL(fileURLWithPath: path)
             result(_fileInfoResult(tempFile: sourceFile, originalURL: url, bookmark: bookmark))
 
-        case .directoryChild(let dirBookmark, _, let relPath):
+        case .directoryChild(let dirBookmark, let relPath):
             var isStale: Bool = false
             let folderUrl = try URL(resolvingBookmarkData: dirBookmark, bookmarkDataIsStale: &isStale)
             logDebug("directory url: \(folderUrl) / relPath: \(relPath) / isStale: \(isStale)")
@@ -562,6 +585,28 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         viewController.present(ctrl, animated: true, completion: nil)
     }
 
+    func openFileOrDirectoryPicker(result: @escaping FlutterResult) {
+        if (_filePickerResult != nil) {
+            result(FlutterError(code: "DuplicatedCall", message: "Only one file open call at a time.", details: nil))
+            return
+        }
+        _filePickerResult = result
+        _activePickerMode = .fileOrDirectory
+        guard let viewController = _registrar?.viewController else {
+            _sendFilePickerResult(FlutterError(code: "ViewControllerUnavailable", message: "No Flutter view controller is available.", details: nil))
+            return
+        }
+        let ctrl: UIDocumentPickerViewController
+        if #available(iOS 14.0, *) {
+            ctrl = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.item, UTType.folder], asCopy: false)
+        } else {
+            ctrl = UIDocumentPickerViewController(documentTypes: [kUTTypeItem as String, kUTTypeFolder as String], in: .open)
+        }
+        ctrl.delegate = self
+        ctrl.modalPresentationStyle = .overCurrentContext
+        viewController.present(ctrl, animated: true, completion: nil)
+    }
+
     private func _copyToTempDirectory(url: URL) throws -> URL {
         let tempDir = NSURL.fileURL(withPath: NSTemporaryDirectory(), isDirectory: true)
         let tempFile = tempDir.appendingPathComponent("\(UUID().uuidString)_\(url.lastPathComponent)")
@@ -597,7 +642,7 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         return tempFile
     }
     
-    private func _prepareUrlForReading(url: URL, persistable: Bool) throws -> [String: String] {
+    private func _prepareUrlForReading(url: URL, persistable: Bool, retainSecurityScope: Bool = true) throws -> [String: String] {
         let securityScope = url.startAccessingSecurityScopedResource()
         if !securityScope {
             logDebug("Warning: startAccessingSecurityScopedResource is false for \(url)")
@@ -608,7 +653,11 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
             let bookmark = try url.bookmarkData()
             let identifier = bookmark.base64EncodedString()
             if securityScope {
-                _retainSecurityScope(identifier: identifier, url: url)
+                if retainSecurityScope {
+                    _retainSecurityScope(identifier: identifier, url: url)
+                } else {
+                    url.stopAccessingSecurityScopedResource()
+                }
             }
             return _fileInfoResult(tempFile: url, originalURL: url, bookmark: bookmark, persistable: persistable)
         } catch {
@@ -635,33 +684,67 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
             let dirBookmarkB64 = dirBookmark.base64EncodedString()
 
             let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isHiddenKey]
-            let children = try FileManager.default.contentsOfDirectory(
-                at: folderUrl,
-                includingPropertiesForKeys: Array(resourceKeys),
-                options: [.skipsHiddenFiles]
-            )
+            var coordError: NSError? = nil
+            var enumerationError: Error? = nil
+            var children: [URL] = []
 
-            let regularFiles = children.filter { childUrl in
-                let values = try? childUrl.resourceValues(forKeys: resourceKeys)
-                if values?.isHidden == true || values?.isDirectory == true || values?.isRegularFile != true {
-                    return false
+            NSFileCoordinator().coordinate(readingItemAt: folderUrl, options: [], error: &coordError) { coordinatedFolderUrl in
+                do {
+                    children = try FileManager.default.contentsOfDirectory(
+                        at: coordinatedFolderUrl,
+                        includingPropertiesForKeys: Array(resourceKeys),
+                        options: []
+                    )
+                } catch {
+                    enumerationError = error
                 }
-                return SwiftFilePickerWritablePlugin._isValidRelativePath(childUrl.lastPathComponent)
-            }.sorted { lhs, rhs in
-                lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
+            }
+            if let coordError = coordError {
+                throw coordError
+            }
+            if let enumerationError = enumerationError {
+                throw enumerationError
             }
 
-            let files: [[String: String]] = try regularFiles.map { childUrl in
-                let childName = childUrl.lastPathComponent
-                let childIdentifier = try SwiftFilePickerWritablePlugin._encodeDirectoryChildIdentifier(
-                    dirBookmarkBase64: dirBookmarkB64,
-                    relPath: childName
+            var entriesByName: [String: URL] = [:]
+            for childUrl in children {
+                let rawName = childUrl.lastPathComponent
+                let values = try? childUrl.resourceValues(forKeys: resourceKeys)
+                if let realName = Self._icloudPlaceholderRealName(for: rawName) {
+                    if values?.isDirectory == true {
+                        continue
+                    }
+                    if entriesByName[realName] == nil {
+                        entriesByName[realName] = folderUrl.appendingPathComponent(realName, isDirectory: false)
+                    }
+                } else {
+                    if rawName.hasPrefix(".") ||
+                        values?.isHidden == true ||
+                        values?.isDirectory == true ||
+                        values?.isRegularFile != true ||
+                        !Self._isValidRelativePath(rawName) {
+                        continue
+                    }
+                    entriesByName[rawName] = folderUrl.appendingPathComponent(rawName, isDirectory: false)
+                }
+            }
+
+            let sortedEntries = entriesByName
+                .map { (name: $0.key, url: $0.value) }
+                .sorted { lhs, rhs in
+                    lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                }
+
+            let files: [[String: String]] = try sortedEntries.map { entry in
+                let childIdentifier = try Self._encodeDirectoryChildIdentifier(
+                    dirBookmark: dirBookmark,
+                    relPath: entry.name
                 )
                 return [
                     "identifier": childIdentifier,
                     "persistable": "true",
-                    "uri": childUrl.absoluteString,
-                    "fileName": childName,
+                    "uri": entry.url.absoluteString,
+                    "fileName": entry.name,
                 ]
             }
 
@@ -736,25 +819,53 @@ extension SwiftFilePickerWritablePlugin : UIDocumentPickerDelegate {
         guard let url = urls.first else {
             return _sendFilePickerResult(nil)
         }
-        do {
-            if pickerMode == .directory {
-                _sendFilePickerResult(try _prepareDirectoryResult(folderUrl: url))
-            } else {
-                _sendFilePickerResult(try _prepareUrlForReading(url: url, persistable: true))
+        if pickerMode == .directory || pickerMode == .fileOrDirectory {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else {
+                    return
+                }
+                do {
+                    let response: Any
+                    if pickerMode == .directory {
+                        response = try self._prepareDirectoryResult(folderUrl: url)
+                    } else if SwiftFilePickerWritablePlugin._isDirectory(url: url) {
+                        let dirMap = try self._prepareDirectoryResult(folderUrl: url)
+                        response = ["type": "directory", "directory": dirMap]
+                    } else {
+                        let fileMap = try self._prepareUrlForReading(url: url, persistable: true, retainSecurityScope: false)
+                        response = ["type": "file", "file": fileMap]
+                    }
+                    DispatchQueue.main.async {
+                        self._sendFilePickerResult(response)
+                    }
+                } catch {
+                    let readError = self._readErrorInfo(error: error, stage: "read", url: url, isStale: nil, startedAccessing: nil)
+                    let label = pickerMode == .directory ? "directory" : "selection"
+                    self.logError("Picked \(label) is not readable: \(readError.code) \(readError.details)")
+                    var details = readError.details
+                    details["reason"] = readError.code
+                    let flutterError = FlutterError(
+                        code: "ErrorProcessingResult",
+                        message: "Error handling result url \(url): \(error)",
+                        details: details
+                    )
+                    DispatchQueue.main.async {
+                        self._sendFilePickerResult(flutterError)
+                    }
+                }
             }
+            return
+        }
+        do {
+            _sendFilePickerResult(try _prepareUrlForReading(url: url, persistable: true))
         } catch {
             let readError = _readErrorInfo(error: error, stage: "read", url: url, isStale: nil, startedAccessing: nil)
-            if pickerMode == .directory {
-                logError("Picked directory is not readable: \(readError.code) \(readError.details)")
-            } else {
-                logError("Picked file is not readable: \(readError.code) \(readError.details)")
-            }
+            logError("Picked file is not readable: \(readError.code) \(readError.details)")
             var details = readError.details
             details["reason"] = readError.code
             _sendFilePickerResult(FlutterError(code: "ErrorProcessingResult", message: "Error handling result url \(url): \(error)", details: details))
             return
         }
-        
     }
         
     public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -917,10 +1028,17 @@ extension SwiftFilePickerWritablePlugin: FlutterStreamHandler {
     }
     
     private func sendEvent(event: [String: String]) {
-        if let _eventSink = _eventSink {
-            _eventSink(event)
+        let deliver = {
+            if let _eventSink = self._eventSink {
+                _eventSink(event)
+            } else {
+                self._eventQueue.append(event)
+            }
+        }
+        if Thread.isMainThread {
+            deliver()
         } else {
-            _eventQueue.append(event)
+            DispatchQueue.main.async(execute: deliver)
         }
     }
     

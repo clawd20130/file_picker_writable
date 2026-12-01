@@ -444,4 +444,230 @@ void main() {
       expect(exception.details, containsPair('stage', 'openDirectory'));
     });
   });
+
+  group('PickedFileOrDirectory', () {
+    test('file constructor and fromJson/toJson round-trip', () {
+      final info = FileInfo(
+        identifier: 'file-bookmark',
+        persistable: true,
+        uri: 'file:///var/mobile/Documents/clip.mkv',
+        fileName: 'clip.mkv',
+      );
+      final picked = PickedFileOrDirectory.file(info);
+
+      expect(picked.isFile, isTrue);
+      expect(picked.isDirectory, isFalse);
+      expect(picked.file, same(info));
+      expect(picked.directory, isNull);
+
+      final json = picked.toJson();
+      expect(json['type'], 'file');
+      final parsed = PickedFileOrDirectory.fromJson(json);
+      expect(parsed.isFile, isTrue);
+      expect(parsed.isDirectory, isFalse);
+      expect(parsed.file?.identifier, 'file-bookmark');
+      expect(parsed.file?.persistable, isTrue);
+      expect(parsed.file?.uri, 'file:///var/mobile/Documents/clip.mkv');
+      expect(parsed.file?.fileName, 'clip.mkv');
+      expect(parsed.directory, isNull);
+      expect(parsed.toString(), 'PickedFileOrDirectory{$json}');
+    });
+
+    test('directory constructor and fromJson/toJson round-trip', () {
+      final dir = DirectoryInfo(
+        name: 'Lectures',
+        uri: 'file:///var/mobile/Documents/Lectures/',
+        identifier: 'dir-bookmark',
+        files: <FileInfo>[
+          FileInfo(
+            identifier:
+                'fpw_dir_child_v1:eyJkaXJCb29rbWFyayI6IlptOXNaR1Z5IiwicmVsUGF0aCI6IlZvbC4uMS5tcDMifQ',
+            persistable: true,
+            uri: 'file:///var/mobile/Documents/Lectures/Vol..1.mp3',
+            fileName: 'Vol..1.mp3',
+          ),
+        ],
+      );
+      final picked = PickedFileOrDirectory.directory(dir);
+
+      expect(picked.isDirectory, isTrue);
+      expect(picked.isFile, isFalse);
+      expect(picked.directory, same(dir));
+      expect(picked.file, isNull);
+
+      final json = picked.toJson();
+      expect(json['type'], 'directory');
+      final parsed = PickedFileOrDirectory.fromJson(json);
+      expect(parsed.isDirectory, isTrue);
+      expect(parsed.isFile, isFalse);
+      expect(parsed.file, isNull);
+      expect(parsed.directory?.name, 'Lectures');
+      expect(parsed.directory?.identifier, 'dir-bookmark');
+      expect(parsed.directory?.files, hasLength(1));
+      expect(parsed.directory?.files.single.fileName, 'Vol..1.mp3');
+      expect(parsed.toString(), 'PickedFileOrDirectory{$json}');
+    });
+
+    test('fromJson throws FormatException on invalid payloads', () {
+      expect(
+        () => PickedFileOrDirectory.fromJson(<String, dynamic>{}),
+        throwsA(isA<FormatException>()),
+      );
+      expect(
+        () => PickedFileOrDirectory.fromJson(<String, dynamic>{
+          'type': 'symlink',
+        }),
+        throwsA(isA<FormatException>()),
+      );
+      expect(
+        () => PickedFileOrDirectory.fromJson(<String, dynamic>{
+          'type': 'file',
+          'file': 'not-a-map',
+        }),
+        throwsA(isA<FormatException>()),
+      );
+      expect(
+        () => PickedFileOrDirectory.fromJson(<String, dynamic>{
+          'type': 'directory',
+          'directory': null,
+        }),
+        throwsA(isA<FormatException>()),
+      );
+    });
+  });
+
+  group('openFileOrDirectory', () {
+    test('parses a picked file result', () async {
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(
+        const MethodChannel(_methodChannel),
+        (call) async {
+          calls.add(call);
+          if (call.method == 'openFileOrDirectoryPicker') {
+            return <Object?, Object?>{
+              'type': 'file',
+              'file': <Object?, Object?>{
+                'identifier': 'file-bookmark-b64',
+                'persistable': 'true',
+                'uri': 'file:///var/mobile/Documents/episode.webm',
+                'fileName': 'episode.webm',
+              },
+            };
+          }
+          return null;
+        },
+      );
+
+      final result = await FilePickerWritable().openFileOrDirectory();
+
+      expect(calls, hasLength(1));
+      expect(calls.single.method, 'openFileOrDirectoryPicker');
+      expect(calls.single.arguments, isNull);
+      expect(result, isNotNull);
+      expect(result!.isFile, isTrue);
+      expect(result.isDirectory, isFalse);
+      expect(result.directory, isNull);
+      expect(result.file?.identifier, 'file-bookmark-b64');
+      expect(result.file?.persistable, isTrue);
+      expect(result.file?.uri, 'file:///var/mobile/Documents/episode.webm');
+      expect(result.file?.fileName, 'episode.webm');
+    });
+
+    test('parses a picked directory result', () async {
+      final calls = <MethodCall>[];
+      const childId =
+          'fpw_dir_child_v1:eyJkaXJCb29rbWFyayI6IlptOXNaR1Z5IiwicmVsUGF0aCI6Imxlc3NvbjEubXAzIn0';
+
+      messenger.setMockMethodCallHandler(
+        const MethodChannel(_methodChannel),
+        (call) async {
+          calls.add(call);
+          if (call.method == 'openFileOrDirectoryPicker') {
+            return <Object?, Object?>{
+              'type': 'directory',
+              'directory': <Object?, Object?>{
+                'name': 'Season 1',
+                'uri': 'file:///var/mobile/Documents/Season%201/',
+                'identifier': 'Zm9sZGVy',
+                'files': <Object?>[
+                  <Object?, Object?>{
+                    'identifier': childId,
+                    'persistable': 'true',
+                    'uri':
+                        'file:///var/mobile/Documents/Season%201/lesson1.mp3',
+                    'fileName': 'lesson1.mp3',
+                  },
+                ],
+              },
+            };
+          }
+          return null;
+        },
+      );
+
+      final result = await FilePickerWritable().openFileOrDirectory();
+
+      expect(calls.single.method, 'openFileOrDirectoryPicker');
+      expect(calls.single.arguments, isNull);
+      expect(result, isNotNull);
+      expect(result!.isDirectory, isTrue);
+      expect(result.isFile, isFalse);
+      expect(result.file, isNull);
+      expect(result.directory?.name, 'Season 1');
+      expect(result.directory?.identifier, 'Zm9sZGVy');
+      expect(result.directory?.files, hasLength(1));
+      expect(result.directory?.files.single.identifier, childId);
+      expect(result.directory?.files.single.fileName, 'lesson1.mp3');
+    });
+
+    test('returns null on user cancellation', () async {
+      messenger.setMockMethodCallHandler(
+        const MethodChannel(_methodChannel),
+        (call) async => null,
+      );
+
+      final result = await FilePickerWritable().openFileOrDirectory();
+
+      expect(result, isNull);
+    });
+
+    test('throws FormatException on malformed native payload', () async {
+      messenger.setMockMethodCallHandler(
+        const MethodChannel(_methodChannel),
+        (call) async => <Object?, Object?>{
+          'type': 'unexpected',
+        },
+      );
+
+      await expectLater(
+        FilePickerWritable().openFileOrDirectory(),
+        throwsA(isA<FormatException>()),
+      );
+    });
+
+    test('propagates PlatformException errors', () async {
+      messenger.setMockMethodCallHandler(
+        const MethodChannel(_methodChannel),
+        (call) async {
+          throw PlatformException(
+            code: 'ErrorProcessingResult',
+            message: 'Unable to read selection.',
+            details: <String, Object>{'reason': 'PermissionDenied'},
+          );
+        },
+      );
+
+      final error =
+          await FilePickerWritable().openFileOrDirectory().then<Object?>(
+                (_) => null,
+                onError: (Object e) => e,
+              );
+
+      expect(error, isA<PlatformException>());
+      final exception = error! as PlatformException;
+      expect(exception.code, 'ErrorProcessingResult');
+      expect(exception.message, 'Unable to read selection.');
+      expect(exception.details, containsPair('reason', 'PermissionDenied'));
+    });
+  });
 }
