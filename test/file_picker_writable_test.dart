@@ -244,4 +244,204 @@ void main() {
     expect(errors.single.code, 'PermissionDenied');
     expect(errors.single.details, containsPair('code', 257));
   });
+
+  group('DirectoryInfo', () {
+    test(
+      'fromJson/toJson and fromJsonString/toJsonString round-trip with multiple files',
+      () {
+        final original = DirectoryInfo(
+          name: 'Lectures',
+          uri: 'file:///private/var/mobile/Containers/Shared/Lectures/',
+          identifier: 'dir-bookmark-base64',
+          files: <FileInfo>[
+            FileInfo(
+              identifier:
+                  'fpw_dir_child_v1:eyJkaXJCb29rbWFyayI6IlptOXNaR1Z5IiwicmVsUGF0aCI6Imxlc3NvbjEubXAzIn0',
+              persistable: true,
+              uri:
+                  'file:///private/var/mobile/Containers/Shared/Lectures/lesson1.mp3',
+              fileName: 'lesson1.mp3',
+            ),
+            FileInfo(
+              identifier:
+                  'content://com.android.externalstorage.documents/tree/primary%3ALectures/document/primary%3ALectures%2Fnotes.txt',
+              persistable: false,
+              uri:
+                  'content://com.android.externalstorage.documents/tree/primary%3ALectures/document/primary%3ALectures%2Fnotes.txt',
+              fileName: null,
+            ),
+          ],
+        );
+
+        final fromMap = DirectoryInfo.fromJson(original.toJson());
+        final fromString = DirectoryInfo.fromJsonString(
+          original.toJsonString(),
+        );
+
+        for (final parsed in <DirectoryInfo>[fromMap, fromString]) {
+          expect(parsed.name, 'Lectures');
+          expect(parsed.uri, original.uri);
+          expect(parsed.identifier, 'dir-bookmark-base64');
+          expect(parsed.files, hasLength(2));
+
+          expect(parsed.files[0].identifier, original.files[0].identifier);
+          expect(parsed.files[0].persistable, isTrue);
+          expect(parsed.files[0].uri, original.files[0].uri);
+          expect(parsed.files[0].fileName, 'lesson1.mp3');
+
+          expect(parsed.files[1].identifier, original.files[1].identifier);
+          expect(parsed.files[1].persistable, isFalse);
+          expect(parsed.files[1].uri, original.files[1].uri);
+          expect(parsed.files[1].fileName, isNull);
+        }
+        expect(fromString.toString(), 'DirectoryInfo{${original.toJson()}}');
+      },
+    );
+
+    test('round-trips empty files list', () {
+      final empty = DirectoryInfo(
+        name: 'EmptyFolder',
+        uri:
+            'content://com.android.externalstorage.documents/tree/primary%3AEmptyFolder',
+        identifier:
+            'content://com.android.externalstorage.documents/tree/primary%3AEmptyFolder',
+        files: <FileInfo>[],
+      );
+
+      final fromMap = DirectoryInfo.fromJson(empty.toJson());
+      final fromString = DirectoryInfo.fromJsonString(empty.toJsonString());
+
+      for (final parsed in <DirectoryInfo>[fromMap, fromString]) {
+        expect(parsed.name, 'EmptyFolder');
+        expect(parsed.uri, empty.uri);
+        expect(parsed.identifier, empty.identifier);
+        expect(parsed.files, isEmpty);
+      }
+    });
+  });
+
+  group('openDirectory', () {
+    test(
+      'invokes openDirectoryPicker and parses DirectoryInfo and FileInfo entries',
+      () async {
+        final calls = <MethodCall>[];
+        const iosChildId =
+            'fpw_dir_child_v1:eyJkaXJCb29rbWFyayI6IlptOXNaR1Z5IiwicmVsUGF0aCI6ImVwaXNvZGUwMS5tNGEifQ';
+        const androidChildId =
+            'content://com.android.externalstorage.documents/tree/primary%3APodcasts/document/primary%3APodcasts%2Fepisode02.mp3';
+
+        messenger.setMockMethodCallHandler(
+          const MethodChannel(_methodChannel),
+          (call) async {
+            calls.add(call);
+            if (call.method == 'openDirectoryPicker') {
+              return <Object?, Object?>{
+                'name': 'Podcasts',
+                'uri': 'file:///var/mobile/Documents/Podcasts/',
+                'identifier': 'Zm9sZGVy',
+                'files': <Object?>[
+                  <Object?, Object?>{
+                    'identifier': iosChildId,
+                    'persistable': 'true',
+                    'uri':
+                        'file:///var/mobile/Documents/Podcasts/episode01.m4a',
+                    'fileName': 'episode01.m4a',
+                  },
+                  <Object?, Object?>{
+                    'identifier': androidChildId,
+                    'persistable': 'true',
+                    'uri': androidChildId,
+                    'fileName': 'episode02.mp3',
+                  },
+                ],
+              };
+            }
+            return null;
+          },
+        );
+
+        final result = await FilePickerWritable().openDirectory();
+
+        expect(calls, hasLength(1));
+        expect(calls.single.method, 'openDirectoryPicker');
+        expect(calls.single.arguments, isNull);
+        expect(result, isNotNull);
+        expect(result!.name, 'Podcasts');
+        expect(result.uri, 'file:///var/mobile/Documents/Podcasts/');
+        expect(result.identifier, 'Zm9sZGVy');
+        expect(result.files, hasLength(2));
+        expect(result.files[0].identifier, iosChildId);
+        expect(result.files[0].persistable, isTrue);
+        expect(
+          result.files[0].uri,
+          'file:///var/mobile/Documents/Podcasts/episode01.m4a',
+        );
+        expect(result.files[0].fileName, 'episode01.m4a');
+        expect(result.files[1].identifier, androidChildId);
+        expect(result.files[1].persistable, isTrue);
+        expect(result.files[1].uri, androidChildId);
+        expect(result.files[1].fileName, 'episode02.mp3');
+      },
+    );
+
+    test('handles an empty folder', () async {
+      messenger.setMockMethodCallHandler(
+        const MethodChannel(_methodChannel),
+        (call) async {
+          if (call.method == 'openDirectoryPicker') {
+            return <Object?, Object?>{
+              'name': 'Empty',
+              'uri':
+                  'content://com.android.externalstorage.documents/tree/primary%3AEmpty',
+              'identifier':
+                  'content://com.android.externalstorage.documents/tree/primary%3AEmpty',
+              'files': <Object?>[],
+            };
+          }
+          return null;
+        },
+      );
+
+      final result = await FilePickerWritable().openDirectory();
+
+      expect(result, isNotNull);
+      expect(result!.name, 'Empty');
+      expect(result.files, isEmpty);
+    });
+
+    test('returns null on user cancellation', () async {
+      messenger.setMockMethodCallHandler(
+        const MethodChannel(_methodChannel),
+        (call) async => null,
+      );
+
+      final result = await FilePickerWritable().openDirectory();
+
+      expect(result, isNull);
+    });
+
+    test('propagates PlatformException errors', () async {
+      messenger.setMockMethodCallHandler(
+        const MethodChannel(_methodChannel),
+        (call) async {
+          throw PlatformException(
+            code: 'PermissionDenied',
+            message: 'Unable to access selected directory.',
+            details: <String, Object>{'stage': 'openDirectory'},
+          );
+        },
+      );
+
+      final error = await FilePickerWritable().openDirectory().then<Object?>(
+            (_) => null,
+            onError: (Object e) => e,
+          );
+
+      expect(error, isA<PlatformException>());
+      final exception = error! as PlatformException;
+      expect(exception.code, 'PermissionDenied');
+      expect(exception.message, 'Unable to access selected directory.');
+      expect(exception.details, containsPair('stage', 'openDirectory'));
+    });
+  });
 }

@@ -74,6 +74,62 @@ class FileInfo {
   String toJsonString() => json.encode(toJson());
 }
 
+/// Contains information about a user selected directory and its top-level
+/// files.
+class DirectoryInfo {
+  DirectoryInfo({
+    required this.name,
+    required this.uri,
+    required this.identifier,
+    required this.files,
+  });
+
+  static DirectoryInfo fromJson(Map<String, dynamic> json) {
+    final rawFiles = json['files'] as List<dynamic>;
+    return DirectoryInfo(
+      name: json['name'] as String,
+      uri: json['uri'] as String,
+      identifier: json['identifier'] as String,
+      files: rawFiles
+          .map(
+            (dynamic item) => FileInfo.fromJson(
+              Map<String, dynamic>.from(item as Map<dynamic, dynamic>),
+            ),
+          )
+          .toList(),
+    );
+  }
+
+  static DirectoryInfo fromJsonString(String jsonString) =>
+      fromJson(json.decode(jsonString) as Map<String, dynamic>);
+
+  /// Display name of the selected directory.
+  final String name;
+
+  /// Platform dependent URI for the directory.
+  final String uri;
+
+  /// Identifier representing the selected directory.
+  final String identifier;
+
+  /// Top-level files contained in the selected directory.
+  final List<FileInfo> files;
+
+  @override
+  String toString() => 'DirectoryInfo{${toJson()}}';
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name,
+        'uri': uri,
+        'identifier': identifier,
+        'files': files.map((file) => file.toJson()).toList(),
+      };
+
+  /// Serializes this data into a json string for easy serialization.
+  /// Can be read back using [fromJsonString].
+  String toJsonString() => json.encode(toJson());
+}
+
 typedef FileReader<T> = Future<T> Function(FileInfo fileInfo, File file);
 
 /// Singleton to accessing services of the FilePickerWritable plugin.
@@ -82,6 +138,8 @@ typedef FileReader<T> = Future<T> Function(FileInfo fileInfo, File file);
 ///
 /// * Open a file picker to let the user pick an existing
 ///   file: [openFile]
+/// * Open a directory picker to let the user pick a directory and list its
+///   top-level files: [openDirectory]
 /// * Open a file picker to let the user pick a location for creating
 ///   a new file: [openFileForCreate]
 /// * Write a previously picked file [writeFileWithIdentifier]
@@ -198,6 +256,20 @@ class FilePickerWritable {
 
       unawaited(closeFile(identifier: fileInfo.identifier));
     }
+  }
+
+  /// Shows a directory picker so the user can select a folder and returns a
+  /// [DirectoryInfo] containing the directory metadata and its top-level files,
+  /// or `null` if the user cancelled the picker.
+  Future<DirectoryInfo?> openDirectory() async {
+    _logger.finest('openDirectory()');
+    final result = await _channel
+        .invokeMethod<Map<Object?, Object?>>('openDirectoryPicker');
+    if (result == null) {
+      _logger.finer('User cancelled directory picker.');
+      return null;
+    }
+    return DirectoryInfo.fromJson(Map<String, dynamic>.from(result));
   }
 
   /// Opens a file picker for the user to create a file.
