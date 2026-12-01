@@ -89,6 +89,9 @@ class FilePickerWritablePlugin :
                             ?: throw FilePickerException("Expected argument 'path'")
             impl.openFilePickerForCreate(result, path)
           }
+          "openDirectoryPicker" -> {
+            impl.openDirectoryPicker(result)
+          }
           "readFileWithIdentifier" -> {
             val identifier =
                     call.argument<String>("identifier")

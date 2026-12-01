@@ -5,11 +5,14 @@ import android.app.Activity.RESULT_OK
 import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.content.Intent
+import android.content.UriPermission
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.annotation.MainThread
+import androidx.annotation.RequiresApi
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
@@ -33,6 +36,7 @@ class FilePickerWritableImpl(private val plugin: ActivityProvider) :
   companion object {
     const val REQUEST_CODE_OPEN_FILE = 40832
     const val REQUEST_CODE_CREATE_FILE = 40833
+    const val REQUEST_CODE_OPEN_DIRECTORY = 40834
   }
 
   private var filePickerCreateFile: File? = null
@@ -94,8 +98,44 @@ class FilePickerWritableImpl(private val plugin: ActivityProvider) :
     }
   }
 
+  @MainThread
+  fun openDirectoryPicker(result: MethodChannel.Result) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+      result.error(
+              "UnsupportedOperation",
+              "Directory picking requires Android 5.0 (API 21) or higher.",
+              null
+      )
+      return
+    }
+    if (filePickerResult != null) {
+      throw FilePickerException("Invalid lifecycle, only one call at a time.")
+    }
+    val activity = requireActivity()
+    filePickerResult = result
+
+    val intent =
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+              addFlags(
+                      Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                              Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                              Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+              )
+            }
+
+    try {
+      activity.startActivityForResult(intent, REQUEST_CODE_OPEN_DIRECTORY)
+    } catch (e: ActivityNotFoundException) {
+      filePickerResult = null
+      plugin.logDebug("exception while launching directory picker", e)
+      result.error("FilePickerNotAvailable", "Unable to start directory picker, $e", null)
+    }
+  }
+
   override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-    if (!arrayOf(REQUEST_CODE_OPEN_FILE, REQUEST_CODE_CREATE_FILE).contains(requestCode)) {
+    if (!arrayOf(REQUEST_CODE_OPEN_FILE, REQUEST_CODE_CREATE_FILE, REQUEST_CODE_OPEN_DIRECTORY)
+                    .contains(requestCode)
+    ) {
       plugin.logDebug("Unknown requestCode $requestCode - ignore")
       return false
     }
@@ -142,6 +182,24 @@ class FilePickerWritableImpl(private val plugin: ActivityProvider) :
             plugin.logDebug("Got result $fileUri")
             handleFileUriCreateResponse(result, fileUri, initialFileContent)
           }
+          REQUEST_CODE_OPEN_DIRECTORY -> {
+            val treeUri = data?.data
+            if (treeUri != null) {
+              if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+                result.error(
+                        "UnsupportedOperation",
+                        "Directory picking requires Android 5.0 (API 21) or higher.",
+                        null
+                )
+              } else {
+                plugin.logDebug("Got directory result $treeUri")
+                handleDirectoryUriResponse(result, treeUri)
+              }
+            } else {
+              plugin.logDebug("Got RESULT_OK with null treeUri?")
+              result.success(null)
+            }
+          }
           else -> {
             // can never happen, we already checked the result code.
             throw IllegalStateException("Unexpected requestCode $requestCode")
@@ -153,6 +211,132 @@ class FilePickerWritableImpl(private val plugin: ActivityProvider) :
       }
     }
     return true
+  }
+
+  @MainThread
+  @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+  private suspend fun handleDirectoryUriResponse(result: MethodChannel.Result, treeUri: Uri) {
+    val activity = requireActivity()
+    val contentResolver = activity.applicationContext.contentResolver
+
+    val directoryInfo =
+            withContext(Dispatchers.IO) {
+              var persistable = false
+              try {
+                contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+                persistable = true
+              } catch (e: SecurityException) {
+                plugin.logDebug("Couldn't take persistable read URI permission on $treeUri", e)
+              }
+
+              val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+              val treeDocumentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+
+              var queriedFolderName: String? = null
+              try {
+                contentResolver.query(
+                        treeDocumentUri,
+                        arrayOf(OpenableColumns.DISPLAY_NAME),
+                        null,
+                        null,
+                        null
+                )?.use { cursor ->
+                  if (cursor.moveToFirst()) {
+                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
+                      queriedFolderName = cursor.getString(nameIndex)
+                    }
+                  }
+                }
+              } catch (e: Exception) {
+                plugin.logDebug("Couldn't query display name for tree $treeUri", e)
+              }
+
+              val folderName =
+                      queriedFolderName?.takeIf { it.isNotBlank() }
+                              ?: fallbackNameFromDocumentId(treeDocId)
+
+              val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+              val projection =
+                      arrayOf(
+                              DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                              DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                              DocumentsContract.Document.COLUMN_MIME_TYPE
+                      )
+              val files = mutableListOf<Map<String, String>>()
+              contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIndex =
+                        cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+
+                while (cursor.moveToNext()) {
+                  val childDocId =
+                          if (idIndex >= 0 && !cursor.isNull(idIndex)) cursor.getString(idIndex)
+                          else null
+                  if (childDocId.isNullOrEmpty()) {
+                    continue
+                  }
+                  val mimeType =
+                          if (mimeIndex >= 0 && !cursor.isNull(mimeIndex))
+                                  cursor.getString(mimeIndex)
+                          else null
+                  if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    continue
+                  }
+                  val displayName =
+                          if (nameIndex >= 0 && !cursor.isNull(nameIndex))
+                                  cursor.getString(nameIndex)
+                          else null
+                  if (displayName != null && displayName.startsWith(".")) {
+                    continue
+                  }
+                  val fileName =
+                          displayName?.takeIf { it.isNotEmpty() }
+                                  ?: fallbackNameFromDocumentId(childDocId)
+                  if (fileName.startsWith(".")) {
+                    continue
+                  }
+                  val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId)
+                  files.add(
+                          mapOf(
+                                  "identifier" to childUri.toString(),
+                                  "uri" to childUri.toString(),
+                                  "fileName" to fileName,
+                                  "persistable" to persistable.toString()
+                          )
+                  )
+                }
+              }
+
+              files.sortWith(
+                      compareBy<Map<String, String>, String>(String.CASE_INSENSITIVE_ORDER) {
+                        it["fileName"].orEmpty()
+                      }.thenBy { it["fileName"].orEmpty() }
+              )
+
+              mapOf(
+                      "name" to folderName,
+                      "uri" to treeUri.toString(),
+                      "identifier" to treeUri.toString(),
+                      "files" to files
+              )
+            }
+
+    result.success(directoryInfo)
+  }
+
+  private fun fallbackNameFromDocumentId(docId: String): String {
+    val decoded = Uri.decode(docId).trimEnd('/', ':')
+    if (decoded.isEmpty()) {
+      return docId
+    }
+    val afterSlash = decoded.substringAfterLast('/')
+    val afterColon = afterSlash.substringAfterLast(':')
+    return afterColon.ifBlank { decoded }
   }
 
   @MainThread
@@ -208,6 +392,25 @@ class FilePickerWritableImpl(private val plugin: ActivityProvider) :
     result.success(copyContentUriAndReturnFileInfo(fileUri))
   }
 
+  private fun hasPersistedTreeReadPermission(contentResolver: ContentResolver, uri: Uri): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP ||
+            uri.scheme != ContentResolver.SCHEME_CONTENT
+    ) {
+      return false
+    }
+    val authority = uri.authority ?: return false
+    val treeDocId =
+            try {
+              DocumentsContract.getTreeDocumentId(uri)
+            } catch (_: IllegalArgumentException) {
+              return false
+            }
+    val parentTreeUri = DocumentsContract.buildTreeDocumentUri(authority, treeDocId)
+    return contentResolver.persistedUriPermissions.any {
+      it.isReadPermission && it.uri == parentTreeUri
+    }
+  }
+
   @MainThread
   private suspend fun copyContentUriAndReturnFileInfo(
     fileUri: Uri
@@ -217,14 +420,34 @@ class FilePickerWritableImpl(private val plugin: ActivityProvider) :
     val contentResolver = activity.applicationContext.contentResolver
 
     return withContext(Dispatchers.IO) {
-      var persistable = false
-      try {
-        val takeFlags: Int =
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        contentResolver.takePersistableUriPermission(fileUri, takeFlags)
-        persistable = true
-      } catch (e: SecurityException) {
-        plugin.logDebug("Couldn't take persistable URI permission on $fileUri", e)
+      var persistable = hasPersistedTreeReadPermission(contentResolver, fileUri)
+      if (!persistable) {
+        try {
+          val takeFlags: Int =
+                  Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+          contentResolver.takePersistableUriPermission(fileUri, takeFlags)
+          persistable = true
+        } catch (e: SecurityException) {
+          plugin.logDebug(
+                  "Couldn't take persistable R/W URI permission on $fileUri, trying read-only",
+                  e
+          )
+          try {
+            contentResolver.takePersistableUriPermission(
+                    fileUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+            persistable = true
+          } catch (readEx: SecurityException) {
+            persistable =
+                    contentResolver.persistedUriPermissions.any {
+                      it.isReadPermission && it.uri == fileUri
+                    }
+            if (!persistable) {
+              plugin.logDebug("Couldn't take persistable read URI permission on $fileUri", readEx)
+            }
+          }
+        }
       }
 
       val fileName = readFileInfo(fileUri, contentResolver)
@@ -255,8 +478,16 @@ class FilePickerWritableImpl(private val plugin: ActivityProvider) :
 
               // Note it's called "Display Name". This is
               // provider-specific, and might not necessarily be the file name.
+              val nameIndex = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+              val rawDisplayName =
+                      if (nameIndex >= 0 && !it.isNull(nameIndex)) {
+                        it.getString(nameIndex)
+                      } else {
+                        null
+                      }
               val displayName: String =
-                      it.getString(it.getColumnIndex(OpenableColumns.DISPLAY_NAME))
+                      rawDisplayName?.takeIf { name -> name.isNotEmpty() }
+                              ?: Uri.decode(uri.lastPathSegment ?: uri.toString())
               plugin.logDebug("Display Name: $displayName")
               displayName
             }
@@ -298,22 +529,49 @@ class FilePickerWritableImpl(private val plugin: ActivityProvider) :
     copyContentUriAndReturn(result, fileUri)
   }
 
+  private fun releaseFlagsFor(permission: UriPermission): Int {
+    var flags = 0
+    if (permission.isReadPermission) {
+      flags = flags or Intent.FLAG_GRANT_READ_URI_PERMISSION
+    }
+    if (permission.isWritePermission) {
+      flags = flags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    }
+    return flags
+  }
+
   fun disposeIdentifier(identifier: String) {
     val activity = requireActivity()
     val contentResolver = activity.applicationContext.contentResolver
-    val takeFlags: Int =
+    val uri = Uri.parse(identifier)
+    val heldPermission = contentResolver.persistedUriPermissions.firstOrNull { it.uri == uri }
+    if (heldPermission != null) {
+      val releaseFlags = releaseFlagsFor(heldPermission)
+      if (releaseFlags != 0) {
+        contentResolver.releasePersistableUriPermission(uri, releaseFlags)
+      }
+      return
+    }
+    if (hasPersistedTreeReadPermission(contentResolver, uri)) {
+      plugin.logDebug(
+              "Skipping disposeIdentifier for tree-child URI $uri; dispose the parent directory identifier to revoke the tree grant."
+      )
+      return
+    }
+    val takeFlags =
             Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-    contentResolver.releasePersistableUriPermission(Uri.parse(identifier), takeFlags)
+    contentResolver.releasePersistableUriPermission(uri, takeFlags)
   }
 
   fun disposeAllIdentifiers() {
     val activity = requireActivity()
     val contentResolver = activity.applicationContext.contentResolver
-    val takeFlags: Int =
-            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     for (permission in contentResolver.persistedUriPermissions) {
-      plugin.logDebug("Releasing identifier: $permission")
-      contentResolver.releasePersistableUriPermission(permission.uri, takeFlags)
+      val releaseFlags = releaseFlagsFor(permission)
+      if (releaseFlags != 0) {
+        plugin.logDebug("Releasing identifier: $permission (flags=$releaseFlags)")
+        contentResolver.releasePersistableUriPermission(permission.uri, releaseFlags)
+      }
     }
   }
 
