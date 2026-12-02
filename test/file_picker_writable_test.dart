@@ -670,4 +670,41 @@ void main() {
       expect(exception.details, containsPair('reason', 'PermissionDenied'));
     });
   });
+
+  group('iCloud download error propagation', () {
+    for (final code in const [
+      'ICLOUD_DOWNLOAD_FAILED',
+      'ICLOUD_DOWNLOAD_TIMEOUT',
+      'FILE_READ_FAILED',
+    ]) {
+      test('readFile propagates $code with diagnostic details', () async {
+        messenger.setMockMethodCallHandler(
+          const MethodChannel(_methodChannel),
+          (call) async {
+            throw PlatformException(
+              code: code,
+              message: 'Failed downloading 002.mp3 from iCloud',
+              details: <String, Object>{
+                'stage': 'read',
+                'fileName': '002.mp3',
+                'downloadingStatus': 'NSURLUbiquitousItemDownloadingStatusNotDownloaded',
+              },
+            );
+          },
+        );
+
+        final error = await FilePickerWritable()
+            .readFile<void>(
+              identifier: 'fpw_dir_child_v1:abc',
+              reader: (info, file) async {},
+            )
+            .then<Object?>((_) => null, onError: (Object e) => e);
+
+        expect(error, isA<PlatformException>());
+        final exception = error! as PlatformException;
+        expect(exception.code, code);
+        expect(exception.details, containsPair('fileName', '002.mp3'));
+      });
+    }
+  });
 }

@@ -371,9 +371,10 @@ class FilePickerWritable {
   /// Reads the file previously picked by the user.
   /// Expects a [FileInfo.identifier] string for [identifier].
   ///
-  /// On iOS a failure is a [PlatformException] whose `code` names the reason:
-  /// `FileNotFound`, `PermissionDenied`, `BookmarkInvalid`,
-  /// `FileNotDownloaded`, `ProviderUnavailable` or `UnknownError`. Its
+  /// On iOS and macOS a failure is a [PlatformException] whose `code` names
+  /// the reason: `FileNotFound`, `PermissionDenied`, `BookmarkInvalid`,
+  /// `FileNotDownloaded`, `ICLOUD_DOWNLOAD_FAILED`, `ICLOUD_DOWNLOAD_TIMEOUT`,
+  /// `ProviderUnavailable`, `FILE_READ_FAILED`, or `UnknownError`. Its
   /// `details` map holds `stage`, `domain`, `code`, `underlyingDomain`,
   /// `underlyingCode`, `isStale`, `startAccessing`, `fileName` (last path
   /// component only) and `downloadingStatus` where known.
@@ -382,7 +383,6 @@ class FilePickerWritable {
     required String identifier,
     required FileReader<T> reader,
   }) async {
-    _logger.finest('readFile()');
     _logger.finest('readFile()');
     final result = await _channel.invokeMapMethod<String, String>(
         'readFileWithIdentifier', {'identifier': identifier});
