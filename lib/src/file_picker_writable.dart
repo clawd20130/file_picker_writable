@@ -373,11 +373,11 @@ class FilePickerWritable {
   ///
   /// On iOS and macOS a failure is a [PlatformException] whose `code` names
   /// the reason: `FileNotFound`, `PermissionDenied`, `BookmarkInvalid`,
-  /// `FileNotDownloaded`, `ICLOUD_DOWNLOAD_FAILED`, `ICLOUD_DOWNLOAD_TIMEOUT`,
-  /// `ProviderUnavailable`, `FILE_READ_FAILED`, or `UnknownError`. Its
+  /// `FileNotDownloaded`, `ProviderUnavailable`, or `UnknownError`. Its
   /// `details` map holds `stage`, `domain`, `code`, `underlyingDomain`,
   /// `underlyingCode`, `isStale`, `startAccessing`, `fileName` (last path
-  /// component only) and `downloadingStatus` where known.
+  /// component only), `downloadingStatus`, and `icloudDownloadError`
+  /// (`failed` or `timeout`) where known.
   ///
   Future<T> readFile<T>({
     required String identifier,

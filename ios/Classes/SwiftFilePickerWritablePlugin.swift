@@ -22,12 +22,12 @@ enum ICloudDownloadError: Error, CustomStringConvertible {
     case failed(fileName: String, underlying: Error)
     case timeout(fileName: String, timeoutSeconds: Int)
 
-    var code: String {
+    var reason: String {
         switch self {
         case .failed:
-            return "ICLOUD_DOWNLOAD_FAILED"
+            return "failed"
         case .timeout:
-            return "ICLOUD_DOWNLOAD_TIMEOUT"
+            return "timeout"
         }
     }
 
@@ -69,33 +69,14 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         case directoryChild(dirBookmark: Data, relPath: String)
     }
 
-    private struct DownloadProgressSnapshot: Equatable {
-        let fileExists: Bool
-        let placeholderExists: Bool
-        let downloadingStatus: URLUbiquitousItemDownloadingStatus?
-        let allocatedSize: Int?
-        let fileSize: Int?
-    }
-
     private struct UbiquitousFileState {
         let fileExists: Bool
         let placeholderExists: Bool
-        let isUbiquitous: Bool
         let downloadingStatus: URLUbiquitousItemDownloadingStatus?
         let isDownloading: Bool
         let downloadingError: Error?
         let allocatedSize: Int?
         let fileSize: Int?
-
-        var progressSnapshot: DownloadProgressSnapshot {
-            return DownloadProgressSnapshot(
-                fileExists: fileExists,
-                placeholderExists: placeholderExists,
-                downloadingStatus: downloadingStatus,
-                allocatedSize: allocatedSize,
-                fileSize: fileSize
-            )
-        }
 
         var needsDownload: Bool {
             if !fileExists && placeholderExists {
@@ -104,10 +85,7 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
             if downloadingStatus == .notDownloaded {
                 return true
             }
-            if isDownloading && downloadingStatus != .current && downloadingStatus != .downloaded {
-                return true
-            }
-            return false
+            return isDownloading && downloadingStatus != .current && downloadingStatus != .downloaded
         }
 
         var isDownloadedAndPresent: Bool {
@@ -218,7 +196,7 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
                     let path = args["path"] as? String else {
                         throw FilePickerError.invalidArguments(message: "Expected 'identifier' and 'path' arguments.")
                 }
-                writeFile(identifier: identifier, path: path, result: result)
+                try writeFile(identifier: identifier, path: path, result: result)
             case "disposeIdentifier", "disposeAllIdentifiers":
                 // iOS doesn't have a concept of disposing identifiers (bookmarks)
                 result(nil)
@@ -368,7 +346,7 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else {
-                Self._finishOnMain(result, FlutterError(code: "FILE_READ_FAILED", message: "Plugin instance was deallocated.", details: nil))
+                Self._finishOnMain(result, FlutterError(code: "UnknownError", message: "Plugin instance was deallocated.", details: nil))
                 return
             }
             switch parsedIdentifier {
@@ -475,8 +453,10 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         let nsError: NSError
         let nestedError: NSError?
         var code: String?
+        var icloudDownloadReason: String? = nil
         if let icloudError = underlyingError as? ICloudDownloadError {
-            code = icloudError.code
+            code = "FileNotDownloaded"
+            icloudDownloadReason = icloudError.reason
             if let cause = icloudError.underlyingError {
                 nsError = cause as NSError
                 nestedError = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
@@ -522,8 +502,10 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         if let downloadingStatus = downloadingStatus {
             details["downloadingStatus"] = downloadingStatus.rawValue
         }
-        let fallbackCode = stage == "read" ? "FILE_READ_FAILED" : "UnknownError"
-        return (code: code ?? fallbackCode, message: "\(underlyingError)", details: details)
+        if let icloudDownloadReason = icloudDownloadReason {
+            details["icloudDownloadError"] = icloudDownloadReason
+        }
+        return (code: code ?? "UnknownError", message: "\(underlyingError)", details: details)
     }
 
     /// The reason code for one error, or nil when its domain and code say nothing specific.
@@ -596,45 +578,30 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         }
     }
     
-    func writeFile(identifier: String, path: String, result: @escaping FlutterResult) {
+    func writeFile(identifier: String, path: String, result: @escaping FlutterResult) throws {
         guard let parsedIdentifier = SwiftFilePickerWritablePlugin._parseIdentifier(identifier) else {
-            Self._finishOnMain(result, FlutterError(code: "FilePickerError", message: "\(FilePickerError.invalidArguments(message: "Unable to decode bookmark/identifier."))", details: nil))
-            return
+            throw FilePickerError.invalidArguments(message: "Unable to decode bookmark/identifier.")
         }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else {
-                Self._finishOnMain(result, FlutterError(code: "UnknownError", message: "Plugin instance was deallocated.", details: nil))
-                return
-            }
-            do {
-                switch parsedIdentifier {
-                case .fileBookmark(let bookmark):
-                    var isStale: Bool = false
-                    let url = try URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &isStale)
-                    self.logDebug("url: \(url) / isStale: \(isStale)")
-                    try self._writeFile(path: path, destination: url)
-                    let sourceFile = URL(fileURLWithPath: path)
-                    let info = self._fileInfoResult(tempFile: sourceFile, originalURL: url, bookmark: bookmark)
-                    Self._finishOnMain(result, info)
+        switch parsedIdentifier {
+        case .fileBookmark(let bookmark):
+            var isStale: Bool = false
+            let url = try URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &isStale)
+            logDebug("url: \(url) / isStale: \(isStale)");
+            try _writeFile(path: path, destination: url)
+            let sourceFile = URL(fileURLWithPath: path)
+            result(_fileInfoResult(tempFile: sourceFile, originalURL: url, bookmark: bookmark))
 
-                case .directoryChild(let dirBookmark, let relPath):
-                    var isStale: Bool = false
-                    let folderUrl = try URL(resolvingBookmarkData: dirBookmark, bookmarkDataIsStale: &isStale)
-                    self.logDebug("directory url: \(folderUrl) / relPath: \(relPath) / isStale: \(isStale)")
-                    let childUrl = folderUrl.appendingPathComponent(relPath, isDirectory: false)
-                    guard SwiftFilePickerWritablePlugin._isDirectChild(childUrl, of: folderUrl) else {
-                        throw FilePickerError.invalidArguments(message: "Invalid relative path for directory child.")
-                    }
-                    try self._writeFile(path: path, destination: childUrl, securityScopedDestination: folderUrl)
-                    let sourceFile = URL(fileURLWithPath: path)
-                    let info = self._fileInfoResult(tempFile: sourceFile, originalURL: childUrl, identifier: identifier)
-                    Self._finishOnMain(result, info)
-                }
-            } catch let error as FilePickerError {
-                Self._finishOnMain(result, FlutterError(code: "FilePickerError", message: "\(error)", details: nil))
-            } catch {
-                Self._finishOnMain(result, FlutterError(code: "UnknownError", message: "\(error)", details: nil))
+        case .directoryChild(let dirBookmark, let relPath):
+            var isStale: Bool = false
+            let folderUrl = try URL(resolvingBookmarkData: dirBookmark, bookmarkDataIsStale: &isStale)
+            logDebug("directory url: \(folderUrl) / relPath: \(relPath) / isStale: \(isStale)")
+            let childUrl = folderUrl.appendingPathComponent(relPath, isDirectory: false)
+            guard SwiftFilePickerWritablePlugin._isDirectChild(childUrl, of: folderUrl) else {
+                throw FilePickerError.invalidArguments(message: "Invalid relative path for directory child.")
             }
+            try _writeFile(path: path, destination: childUrl, securityScopedDestination: folderUrl)
+            let sourceFile = URL(fileURLWithPath: path)
+            result(_fileInfoResult(tempFile: sourceFile, originalURL: childUrl, identifier: identifier))
         }
     }
     
@@ -951,7 +918,6 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
 
     private func _inspectUbiquitousState(url: URL, placeholderUrl: URL) -> UbiquitousFileState {
         let keys: Set<URLResourceKey> = [
-            .isUbiquitousItemKey,
             .ubiquitousItemDownloadingStatusKey,
             .ubiquitousItemIsDownloadingKey,
             .ubiquitousItemDownloadingErrorKey,
@@ -977,7 +943,6 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         return UbiquitousFileState(
             fileExists: fileExists,
             placeholderExists: placeholderExists,
-            isUbiquitous: (values?.isUbiquitousItem ?? false) || placeholderExists,
             downloadingStatus: values?.ubiquitousItemDownloadingStatus,
             isDownloading: values?.ubiquitousItemIsDownloading ?? false,
             downloadingError: values?.ubiquitousItemDownloadingError,
@@ -1018,36 +983,28 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
 
         var lastProgressAt = Date()
         var lastKickAt = lastProgressAt
-        var lastSnapshot = state.progressSnapshot
+        var prevFileExists = state.fileExists
+        var prevPlaceholderExists = state.placeholderExists
+        var prevStatus = state.downloadingStatus
         var highestAllocatedSize = state.allocatedSize ?? 0
         var highestFileSize = state.fileSize ?? 0
 
-        while true {
-            let now = Date()
-            if now >= maxDeadline {
-                break
-            }
-            if now.timeIntervalSince(lastProgressAt) >= Self.icloudDownloadStallTimeoutSeconds {
-                break
-            }
-
+        while Date() < maxDeadline && Date().timeIntervalSince(lastProgressAt) < Self.icloudDownloadStallTimeoutSeconds {
             Thread.sleep(forTimeInterval: Self.icloudDownloadPollIntervalSeconds)
-            let pollTime = Date()
+            let now = Date()
             state = _inspectUbiquitousState(url: url, placeholderUrl: placeholderUrl)
             if let downloadError = state.downloadingError {
                 logError("iCloud download error for \(url.lastPathComponent): \(downloadError)")
                 throw ICloudDownloadError.failed(fileName: url.lastPathComponent, underlying: downloadError)
             }
-            if state.isDownloadedAndPresent {
-                logDebug("iCloud download finished for \(url.lastPathComponent)")
-                return
-            }
-            if !state.fileExists && !state.placeholderExists {
+            if state.isDownloadedAndPresent || (!state.fileExists && !state.placeholderExists) {
                 return
             }
 
-            let snapshot = state.progressSnapshot
-            var madeProgress = false
+            var madeProgress = state.isDownloading
+                || state.fileExists != prevFileExists
+                || state.placeholderExists != prevPlaceholderExists
+                || state.downloadingStatus != prevStatus
             if let allocated = state.allocatedSize, allocated > highestAllocatedSize {
                 highestAllocatedSize = allocated
                 madeProgress = true
@@ -1056,22 +1013,16 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
                 highestFileSize = size
                 madeProgress = true
             }
-            if snapshot.fileExists != lastSnapshot.fileExists
-                || snapshot.placeholderExists != lastSnapshot.placeholderExists
-                || snapshot.downloadingStatus != lastSnapshot.downloadingStatus {
-                madeProgress = true
-            }
-            if state.isDownloading {
-                madeProgress = true
-            }
 
             if madeProgress {
-                lastProgressAt = pollTime
-            } else if pollTime.timeIntervalSince(lastKickAt) >= Self.icloudDownloadReKickIntervalSeconds {
-                lastKickAt = pollTime
+                lastProgressAt = now
+            } else if now.timeIntervalSince(lastKickAt) >= Self.icloudDownloadReKickIntervalSeconds {
+                lastKickAt = now
                 _startUbiquitousDownload(url: url, placeholderUrl: placeholderUrl)
             }
-            lastSnapshot = snapshot
+            prevFileExists = state.fileExists
+            prevPlaceholderExists = state.placeholderExists
+            prevStatus = state.downloadingStatus
         }
 
         state = _inspectUbiquitousState(url: url, placeholderUrl: placeholderUrl)
@@ -1092,92 +1043,30 @@ public class SwiftFilePickerWritablePlugin: NSObject, FlutterPlugin {
         }
     }
 
-    private static func _isTransientICloudReadError(_ error: Error) -> Bool {
-        let nsError = error as NSError
-        if _isTransientICloudNSError(nsError) {
-            return true
-        }
-        if let nested = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
-            return _isTransientICloudNSError(nested)
-        }
-        return false
-    }
-
-    private static func _isTransientICloudNSError(_ error: NSError) -> Bool {
-        switch error.domain {
-        case NSCocoaErrorDomain:
-            return error.code == NSFileNoSuchFileError
-                || error.code == NSFileReadNoSuchFileError
-                || error.code == NSUbiquitousFileUnavailableError
-        case NSPOSIXErrorDomain:
-            return error.code == Int(ENOENT)
-        default:
-            return false
-        }
-    }
-
     private func _warmUpReadableFile(url: URL) throws {
         let maxDeadline = Date().addingTimeInterval(Self.icloudDownloadMaxTotalWaitSeconds)
-        let placeholderUrl = Self._icloudPlaceholderUrl(for: url)
         try _waitForUbiquitousDownloadIfNeeded(url: url, maxDeadline: maxDeadline)
 
-        var stallStart: Date? = nil
-        while true {
-            var coordinationError: NSError? = nil
-            var readError: Error? = nil
+        var coordinationError: NSError? = nil
+        var readError: Error? = nil
 
-            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedUrl in
-                do {
-                    let handle = try FileHandle(forReadingFrom: coordinatedUrl)
-                    defer {
-                        handle.closeFile()
-                    }
-                    _ = try handle.read(upToCount: 1)
-                } catch let error {
-                    readError = error
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedUrl in
+            do {
+                let handle = try FileHandle(forReadingFrom: coordinatedUrl)
+                defer {
+                    handle.closeFile()
                 }
+                _ = try handle.read(upToCount: 1)
+            } catch let error {
+                readError = error
             }
+        }
 
-            if coordinationError == nil && readError == nil {
-                return
-            }
-
-            let attemptError: Error = coordinationError ?? readError!
-            let state = _inspectUbiquitousState(url: url, placeholderUrl: placeholderUrl)
-            if let downloadError = state.downloadingError {
-                logError("iCloud download error during coordinated read of \(url.lastPathComponent): \(downloadError)")
-                throw ICloudDownloadError.failed(fileName: url.lastPathComponent, underlying: downloadError)
-            }
-
-            let shouldRetry = Self._isTransientICloudReadError(attemptError)
-                && (state.needsDownload || state.isUbiquitous || state.placeholderExists)
-            if !shouldRetry {
-                throw attemptError
-            }
-
-            let now = Date()
-            if state.isDownloading {
-                stallStart = nil
-            } else if stallStart == nil {
-                stallStart = now
-            }
-
-            let stalled = stallStart.map { now.timeIntervalSince($0) >= Self.icloudDownloadStallTimeoutSeconds } ?? false
-            if stalled || now >= maxDeadline {
-                logError("Timed out coordinating stalled iCloud file \(url.lastPathComponent): \(attemptError)")
-                throw ICloudDownloadError.timeout(
-                    fileName: url.lastPathComponent,
-                    timeoutSeconds: Int(Self.icloudDownloadStallTimeoutSeconds)
-                )
-            }
-
-            logDebug("Transient iCloud read error for \(url.lastPathComponent): \(attemptError); retrying download wait")
-            _startUbiquitousDownload(url: url, placeholderUrl: placeholderUrl)
-            if state.needsDownload {
-                try _waitForUbiquitousDownloadIfNeeded(url: url, maxDeadline: maxDeadline)
-            } else {
-                Thread.sleep(forTimeInterval: Self.icloudDownloadPollIntervalSeconds)
-            }
+        if let coordinationError = coordinationError {
+            throw coordinationError
+        }
+        if let readError = readError {
+            throw readError
         }
     }
     
@@ -1333,44 +1222,35 @@ extension SwiftFilePickerWritablePlugin: FlutterApplicationLifeCycleDelegate {
     }
     
     private func _handleUrl(url: URL, persistable: Bool) {
-        if !url.isFileURL {
-            _channel.invokeMethod("handleUri", arguments: url.absoluteString)
-            return
-        }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else {
-                return
-            }
-            do {
-                let fileInfo = try self._prepareUrlForReading(url: url, persistable: persistable)
-                DispatchQueue.main.async {
-                    self._channel.invokeMethod("openFile", arguments: fileInfo) { _ in
-                        guard !persistable else {
-                            return
+        do {
+            if (url.isFileURL) {
+                _channel.invokeMethod("openFile", arguments: try _prepareUrlForReading(url: url, persistable: persistable)) { result in
+                    guard !persistable else {
+                        // Persistable files don't need cleanup
+                        return
+                    }
+                    if self._isInboxFile(url) {
+                        do {
+                            try FileManager.default.removeItem(at: url)
+                        } catch let error {
+                            self.logError("Failed to delete inbox file \(url); error: \(error)")
                         }
-                        if self._isInboxFile(url) {
-                            do {
-                                try FileManager.default.removeItem(at: url)
-                            } catch let error {
-                                self.logError("Failed to delete inbox file \(url); error: \(error)")
-                            }
-                        } else {
-                            self.logError("Unexpected non-persistable file \(url)")
-                        }
+                    } else {
+                        self.logError("Unexpected non-persistable file \(url)")
                     }
                 }
-            } catch let error {
-                self.logError("Error handling open url for \(url): \(error)")
-                let readError = self._readErrorInfo(error: error, stage: "read", url: url, isStale: nil, startedAccessing: nil)
-                let arguments: [String: Any] = [
-                    "message": "Error while handling openUrl for isFileURL=\(url.isFileURL): \(error)",
-                    "code": readError.code,
-                    "details": readError.details,
-                ]
-                DispatchQueue.main.async {
-                    self._channel.invokeMethod("handleError", arguments: arguments)
-                }
+            } else {
+                _channel.invokeMethod("handleUri", arguments: url.absoluteString)
             }
+        } catch let error {
+            logError("Error handling open url for \(url): \(error)")
+            let readError = _readErrorInfo(error: error, stage: "read", url: url, isStale: nil, startedAccessing: nil)
+            let arguments: [String: Any] = [
+                "message": "Error while handling openUrl for isFileURL=\(url.isFileURL): \(error)",
+                "code": readError.code,
+                "details": readError.details,
+            ]
+            _channel.invokeMethod("handleError", arguments: arguments)
         }
     }
 

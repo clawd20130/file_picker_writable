@@ -672,22 +672,26 @@ void main() {
   });
 
   group('iCloud download error propagation', () {
-    for (final code in const [
-      'ICLOUD_DOWNLOAD_FAILED',
-      'ICLOUD_DOWNLOAD_TIMEOUT',
-      'FILE_READ_FAILED',
+    for (final entry in const <({String code, String? reason})>[
+      (code: 'FileNotDownloaded', reason: 'failed'),
+      (code: 'FileNotDownloaded', reason: 'timeout'),
+      (code: 'UnknownError', reason: null),
     ]) {
-      test('readFile propagates $code with diagnostic details', () async {
+      final label =
+          entry.reason == null ? entry.code : '${entry.code} (${entry.reason})';
+      test('readFile propagates $label with diagnostic details', () async {
         messenger.setMockMethodCallHandler(
           const MethodChannel(_methodChannel),
           (call) async {
             throw PlatformException(
-              code: code,
+              code: entry.code,
               message: 'Failed downloading 002.mp3 from iCloud',
               details: <String, Object>{
                 'stage': 'read',
                 'fileName': '002.mp3',
-                'downloadingStatus': 'NSURLUbiquitousItemDownloadingStatusNotDownloaded',
+                'downloadingStatus':
+                    'NSURLUbiquitousItemDownloadingStatusNotDownloaded',
+                if (entry.reason != null) 'icloudDownloadError': entry.reason!,
               },
             );
           },
@@ -702,8 +706,14 @@ void main() {
 
         expect(error, isA<PlatformException>());
         final exception = error! as PlatformException;
-        expect(exception.code, code);
+        expect(exception.code, entry.code);
         expect(exception.details, containsPair('fileName', '002.mp3'));
+        if (entry.reason != null) {
+          expect(
+            exception.details,
+            containsPair('icloudDownloadError', entry.reason),
+          );
+        }
       });
     }
   });
